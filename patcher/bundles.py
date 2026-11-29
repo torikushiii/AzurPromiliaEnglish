@@ -737,7 +737,14 @@ def translate_labels(plain: bytes, strings: dict[str, str]):
             segs.append((run, len(new), upto - run))
             new.extend(plain[run:upto])
 
+    # Keys the table does not have yet are appended.
+    known = {key for key, _ in pairs}
+    added = [key for key in strings if key not in known]
     _, pos = _string(plain, lang_at)
+    if added:
+        flush(pos)
+        new += struct.pack("<i", len(pairs) + len(added))
+        run = pos + 4
     pos += 4
     for key, value in pairs:
         _, pos = _string(plain, pos)
@@ -749,6 +756,9 @@ def translate_labels(plain: bytes, strings: dict[str, str]):
             _put_string(new, english.encode("utf-8"))
             run = pos
     flush(end)
+    for key in added:
+        _put_string(new, key.encode("utf-8"))
+        _put_string(new, strings[key].encode("utf-8"))
     size = len(new) - start
     if size > end - start:
         raise BundleError("The English labels are longer than the Japanese.")
@@ -759,7 +769,40 @@ def translate_labels(plain: bytes, strings: dict[str, str]):
     return bytes(new), [s for s in segs if s[2] > 0]
 
 
-EDITORS = {"csv": translate_csv_table, "labels": translate_labels}
+def replace_strings(plain: bytes, strings: dict[str, str]):
+    """(new plain, unchanged segments): same-length string replacements.
+
+    `strings` maps the offset of a length-prefixed string to "OLD>NEW".
+    """
+    new = bytearray(plain)
+    spans = []
+    for spot, change in strings.items():
+        at = int(spot)
+        old, _, repl = (s.encode("utf-8") for s in change.partition(">"))
+        if (
+            len(old) != len(repl)
+            or at < 4
+            or plain[at : at + len(old)] != old
+            or plain[at - 4 : at] != struct.pack("<i", len(old))
+        ):
+            raise BundleError("A text bundle has an unexpected format.")
+        new[at : at + len(repl)] = repl
+        spans.append((at, at + len(repl)))
+    segs, pos = [], 0
+    for a, b in sorted(spans):
+        if a > pos:
+            segs.append((pos, pos, a - pos))
+        pos = b
+    if pos < len(plain):
+        segs.append((pos, pos, len(plain) - pos))
+    return bytes(new), segs
+
+
+EDITORS = {
+    "csv": translate_csv_table,
+    "labels": translate_labels,
+    "replace": replace_strings,
+}
 
 
 def _bundle(data: bytes, info: TextBundle) -> bytes:

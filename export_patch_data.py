@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import re
 import struct
 import sys
 from array import array
@@ -61,14 +62,35 @@ def stock_bundle_file(role, raw):
     return raw
 
 
+EDITS = STUFF / "bundle-edits"
+
+
+def edit_config():
+    path = EDITS / "edits.json"
+    if not path.is_file():
+        return {"labels": {}, "edits": []}
+    return json.loads(path.read_text("utf-8"))
+
+
 def text_bundles():
     out = []
+    new_labels = edit_config()["labels"]
     for role in SHIPPED_BUNDLES:
         kind, path, marker, strings_file = tb.TARGETS[role]
         stock = stock_bundle_file(role, (tb.GAME / path).read_bytes())
         info = tb.locate(stock, kind, path, marker)
         info.role = role
         info.strings = json.loads((STUFF / strings_file).read_text("utf-8"))
+        if role == "labels":
+            plain = bundles.table_plain(stock, info)
+            known = {key for key, _ in bundles.read_labels(plain)[2]}
+            stray = sorted(set(info.strings) - known - set(new_labels))
+            if stray:
+                raise SystemExit(f"labels: keys not in the table: {stray[:10]}")
+            clash = sorted(set(new_labels) & known)
+            if clash:
+                raise SystemExit(f"labels: new keys already in the table: {clash}")
+            info.strings.update(new_labels)
         plan = bundles.build_plan(stock, info)  # the slow search, done once here
         start, end, _ = bundles.changed_range(stock, info, plan)
         patched = bundles._patched(stock, info, plan)  # must work without the fallback
@@ -82,6 +104,80 @@ def text_bundles():
             flush=True,
         )
         out.append((info, stock, plan))
+    return out
+
+
+def extra_bundles():
+    """[(infos, stock, patched)] per file for the string replacements in edits.json.
+
+    Bundles in one file are edited in order and share the file's stock and patched
+    hashes. The stock file is kept next to edits.json, so a later export still works
+    while the game holds our install.
+    """
+    by_file = {}
+    for e in edit_config()["edits"]:
+        by_file.setdefault(e["file"], []).append(e)
+    out, n = [], 0
+    for path, edits in by_file.items():
+        current = (tb.GAME / path).read_bytes()
+        saved = EDITS / "stock" / Path(path).name
+        if saved.is_file():
+            stock = saved.read_bytes()
+        else:
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            saved.write_bytes(current)
+            stock = current
+        data, infos = stock, []
+        by_bundle = {}
+        for e in edits:
+            by_bundle.setdefault(e["bundle"], []).append(e)
+        for at, group in sorted(by_bundle.items()):
+            starts = [m.start() for m in re.finditer(rb"UnityFS\x00", data)]
+            end = (starts + [len(data)])[starts.index(at) + 1]
+            sub = data[at:end]
+            blocks = bundles.parse_blocks(sub)
+            offs = [sum(b.usize for b in blocks[:i]) for i in range(len(blocks))]
+            used = {
+                max(i for i, o in enumerate(offs) if o <= x)
+                for e in group
+                for x in (e["at"], e["at"] + len(e["old"]) - 1)
+            }
+            first, last = min(used), max(used)
+            n += 1
+            info = bundles.TextBundle(
+                f"extra-{n}",
+                "replace",
+                path,
+                at,
+                end - at,
+                tb.header_key(sub).hex(),
+                list(range(first, last + 1)),
+                sha(stock),
+                "",
+                0,
+                0,
+                "",
+                {str(e["at"] - offs[first]): f"{e['old']}>{e['new']}" for e in group},
+            )
+            plan = bundles.build_plan(data, info)
+            start, stop, _ = bundles.changed_range(data, info, plan)
+            info.backup_start, info.backup_end = start, stop
+            info.backup_sha256 = sha(data[start:stop])
+            data = bundles._patched(data, info, plan)
+            infos.append((info, plan))
+        for info, _ in infos:
+            info.patched_sha256 = sha(data)
+        if sha(current) not in (sha(stock), sha(data)):
+            raise SystemExit(
+                f"{Path(path).name} is neither the saved stock copy nor our patched "
+                "version: delete the saved copy and check edits.json."
+            )
+        print(
+            f"{Path(path).name}: {len(edits)} edits, stock {sha(stock)[:12]}  "
+            f"english {sha(data)[:12]}",
+            flush=True,
+        )
+        out.append((infos, stock, data))
     return out
 
 
@@ -163,6 +259,8 @@ def main():
                 edits.extend((ptr, before, after))
     print(f"table rows changed: {len(edits) // 3}", flush=True)
     shipped = text_bundles()
+    extras = extra_bundles()
+    extra_infos = [pair for infos, _, _ in extras for pair in infos]
 
     data = engine.PatchData(
         args.version,
@@ -173,8 +271,9 @@ def main():
         new_hashes,
         edits,
         game_version,
-        [info for info, _, _ in shipped],
-        {info.role: plan for info, _, plan in shipped},
+        [info for info, _, _ in shipped] + [info for info, _ in extra_infos],
+        {info.role: plan for info, _, plan in shipped}
+        | {info.role: plan for info, plan in extra_infos},
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     engine.save_patch_data(args.out, data)
@@ -196,6 +295,17 @@ def main():
         assert (
             sha(bundles.restored_bytes(patched, loaded, backup)) == loaded.stock_sha256
         )
+    for infos, stock, patched in extras:
+        roles = [info.role for info, _ in infos]
+        loaded = [next(b for b in data.text_bundles if b.role == r) for r in roles]
+        new, backups = stock, []
+        for info in loaded:
+            backups.append(new[info.backup_start : info.backup_end])
+            new = bundles._patched(new, info, data.bundle_plans[info.role])
+        assert new == patched and sha(new) == loaded[0].patched_sha256
+        for info, backup in zip(reversed(loaded), reversed(backups), strict=True):
+            new = bundles.restored_bytes(new, info, backup)
+        assert sha(new) == loaded[0].stock_sha256
     print("simulating restore...", flush=True)
     assert sha(engine._stock_pool(final["pool"], data)) == files["pool"].stock_sha256
     assert (

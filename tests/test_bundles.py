@@ -154,6 +154,77 @@ class BundleTests(unittest.TestCase):
             bundles.patched_bytes(self.stock, self.info)
 
 
+EXTRA_PATH = r"AzurPromiliaJP_Data\StreamingAssets\.res\default_package\extra.r"
+
+
+def keyed_block(rng: random.Random, keys: list[bytes]) -> tuple[bytes, list[int]]:
+    """Plain data with length-prefixed strings at known offsets."""
+    data, spots = bytearray(bytes(rng.randrange(8) for _ in range(400))), []
+    for key in keys:
+        data += bytes(-len(data) % 4) + struct.pack("<i", len(key))
+        spots.append(len(data))
+        data += key + bytes(rng.randrange(8) for _ in range(300))
+    return bytes(data), spots
+
+
+def extra_info(data, at, size, role, spots) -> bundles.TextBundle:
+    return bundles.TextBundle(
+        role, "replace", EXTRA_PATH, at, size, KEY.hex(), [0], engine._sha(data),
+        "", 0, 0, "", {str(spot): "AAAA1111>BBBB2222" for spot in spots},
+    )  # fmt: skip
+
+
+def extra_file(rng: random.Random):
+    """Two bundles in one file, each with a string to replace."""
+    parts, spots = [], []
+    for keys in ([b"AAAA1111", b"CCCC3333", b"AAAA1111"], [b"AAAA1111"]):
+        plain, at = keyed_block(rng, keys)
+        parts.append(make_bundle([plain]))
+        spots.append([a for a, k in zip(at, keys, strict=True) if k == b"AAAA1111"])
+    stock = b"".join(parts)
+    data, infos, offset = stock, [], 0
+    for n, (part, at) in enumerate(zip(parts, spots, strict=True)):
+        info = extra_info(stock, offset, len(part), f"extra-{n}", at)
+        start, end, _ = bundles.changed_range(data, info)
+        info.backup_start, info.backup_end = start, end
+        info.backup_sha256 = engine._sha(data[start:end])
+        data = bundles.patched_bytes(data, info)
+        infos.append(info)
+        offset += len(part)
+    for info in infos:
+        info.patched_sha256 = engine._sha(data)
+    return stock, infos, data
+
+
+class ReplaceTests(unittest.TestCase):
+    def test_replace_only_touches_the_strings(self):
+        plain, spots = keyed_block(random.Random(3), [b"AAAA1111", b"CCCC3333"])
+        new, segs = bundles.replace_strings(plain, {str(spots[0]): "AAAA1111>BBBB2222"})
+        self.assertEqual(new[spots[0] : spots[0] + 8], b"BBBB2222")
+        self.assertEqual(new[spots[1] : spots[1] + 8], b"CCCC3333")
+        self.assertEqual(len(new), len(plain))
+        for old, pos, length in segs:
+            self.assertEqual(new[pos : pos + length], plain[old : old + length])
+
+    def test_unexpected_string_is_refused(self):
+        plain, spots = keyed_block(random.Random(3), [b"CCCC3333"])
+        with self.assertRaises(bundles.BundleError):
+            bundles.replace_strings(plain, {str(spots[0]): "AAAA1111>BBBB2222"})
+
+    def test_two_bundles_in_one_file_patch_and_restore(self):
+        stock, infos, patched = extra_file(random.Random(4))
+        self.assertEqual(len(patched), len(stock))
+        for info in infos:
+            plain = bundles.table_plain(patched, info)
+            for spot in info.strings:
+                self.assertEqual(plain[int(spot) : int(spot) + 8], b"BBBB2222")
+        data = patched
+        for info in reversed(infos):
+            backup = stock[info.backup_start : info.backup_end]
+            data = bundles.restored_bytes(data, info, backup)
+        self.assertEqual(data, stock)
+
+
 class GameBundleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -200,6 +271,20 @@ class GameBundleTests(unittest.TestCase):
             engine.restore(self.game, self.patch)
         self.assertEqual(Fixture.file(self.game, POOL).read_bytes(), pool)
         self.assertEqual(engine.inspect(self.game, self.patch).kind, "patched")
+
+    def test_file_with_two_bundles_installs_and_restores(self):
+        stock, infos, patched = extra_file(random.Random(6))
+        extra = self.game / Path(EXTRA_PATH.replace("\\", "/"))
+        extra.parent.mkdir(parents=True)
+        extra.write_bytes(stock)
+        self.patch.text_bundles = [self.info, *infos]
+        engine.install(self.game, self.patch)
+        status = engine.inspect(self.game, self.patch)
+        self.assertEqual(status.kind, "patched")
+        self.assertEqual(extra.read_bytes(), patched)
+        engine.restore(self.game, self.patch)
+        self.assertEqual(engine.inspect(self.game, self.patch).kind, "stock")
+        self.assertEqual(extra.read_bytes(), stock)
 
     def test_changed_bundle_is_skipped(self):
         data = bytearray(self.stock)

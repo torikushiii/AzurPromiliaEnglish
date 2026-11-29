@@ -482,37 +482,56 @@ def _bundle_state(game: Path, info: bundles.TextBundle) -> str | None:
     return None
 
 
+def _bundle_groups(patch: PatchData) -> list[list[bundles.TextBundle]]:
+    """The text bundles grouped by file, in patch-data order."""
+    groups: dict[str, list[bundles.TextBundle]] = {}
+    for info in patch.text_bundles:
+        groups.setdefault(info.path, []).append(info)
+    return list(groups.values())
+
+
 def _backup_path(info: bundles.TextBundle) -> Path:
     return BACKUP_DIR / f"{info.role}-{info.stock_sha256[:16]}.bin"
 
 
 def _bundle_replacement(
-    game: Path, info: bundles.TextBundle, to_patched: bool, plan: dict | None = None
+    game: Path,
+    infos: list[bundles.TextBundle],
+    to_patched: bool,
+    plans: dict | None = None,
 ):
-    target = _bundle_path(game, info)
+    """One file's new bytes. Several bundles in one file are edited in order; they
+    share the file's stock and patched hashes."""
+    plans = plans or {}
+    target = _bundle_path(game, infos[0])
     current = target.read_bytes()
+    new = current
     try:
-        if to_patched:
-            new = bundles.patched_bytes(current, info, plan)
-            original = current[info.backup_start : info.backup_end]
-            if _sha(original) != info.backup_sha256:
-                raise PatchError(f"{target.name} does not match the tested version.")
-            backup = _backup_path(info)
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            if not backup.is_file() or backup.read_bytes() != original:
-                backup.write_bytes(original)
-        else:
-            saved = _backup_path(info)
-            original = saved.read_bytes() if saved.is_file() else b""
-            if _sha(original) != info.backup_sha256:
-                raise PatchError(
-                    f"The saved original of {target.name} is missing, so its English "
-                    "startup text cannot be removed here. Use the in-game resource "
-                    "check to restore the original files."
-                )
-            new = bundles.restored_bytes(current, info, original)
+        for info in infos if to_patched else reversed(infos):
+            if to_patched:
+                original = new[info.backup_start : info.backup_end]
+                if _sha(original) != info.backup_sha256:
+                    raise PatchError(
+                        f"{target.name} does not match the tested version."
+                    )
+                new = bundles.patched_bytes(new, info, plans.get(info.role))
+                backup = _backup_path(info)
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                if not backup.is_file() or backup.read_bytes() != original:
+                    backup.write_bytes(original)
+            else:
+                saved = _backup_path(info)
+                original = saved.read_bytes() if saved.is_file() else b""
+                if _sha(original) != info.backup_sha256:
+                    raise PatchError(
+                        f"The saved original of {target.name} is missing, so its "
+                        "English text cannot be removed here. Use the in-game resource "
+                        "check to restore the original files."
+                    )
+                new = bundles.restored_bytes(new, info, original)
     except bundles.BundleError as e:
         raise PatchError(f"{target.name}: {e}") from e
+    info = infos[0]
     expected = info.patched_sha256 if to_patched else info.stock_sha256
     if _sha(new) != expected:
         raise PatchError(
@@ -629,11 +648,12 @@ def _run(game: Path, patch: PatchData, to_patched: bool, progress) -> str:
                 "Nothing was changed."
             )
         replacements.append((target, current, new))
-    for info in patch.text_bundles:
-        if status.states.get(info.role) not in (None, want):
-            progress(f"Building {_bundle_path(game, info).name}...")
-            plan = patch.bundle_plans.get(info.role)
-            replacements.append(_bundle_replacement(game, info, to_patched, plan))
+    for infos in _bundle_groups(patch):
+        if status.states.get(infos[0].role) not in (None, want):
+            progress(f"Building {_bundle_path(game, infos[0]).name}...")
+            replacements.append(
+                _bundle_replacement(game, infos, to_patched, patch.bundle_plans)
+            )
     _install(replacements, progress)
     final = inspect(game, patch)
     if final.kind != want:
