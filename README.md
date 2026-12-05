@@ -1,5 +1,15 @@
 # Azur Promilia English Fan Patch
 
+> [!TIP]
+> ### 📖 Azur Promilia Wiki: [promilia.ennead.cc](https://promilia.ennead.cc/)
+> Browse the game in English, using the same translations as this patch:
+> - **Characters:** profiles, skills, ascension and outfits
+> - **Kibo:** dex entries, habitats, factors and skins, plus the best Kibo for each farm station
+> - **Anima** and **Factors**
+> - **Interactive map** with Kibo spawns
+>
+> Every page can switch between English and Japanese.
+
 > [!WARNING]
 > Use at your own risk. We are not responsible for any action taken against your account as a result of using this translation tool.
 
